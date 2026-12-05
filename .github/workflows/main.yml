@@ -1,0 +1,229 @@
+name: Cek Spek & Benchmark Runner GitHub
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner_os:
+        description: 'Image Runner yang ingin dites'
+        required: true
+        default: 'ubuntu-latest'
+        type: choice
+        options:
+          - ubuntu-latest
+          - ubuntu-24.04
+          - ubuntu-22.04
+      tes_widget_chrome:
+        description: 'Jalankan simulasi real-time Widget Chrome + Xvfb + PulseAudio?'
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  benchmark:
+    runs-on: ${{ inputs.runner_os || 'ubuntu-latest' }}
+    steps:
+      - name: 1. Spek Hardware, OS, Software Bawaan & Jaringan
+        run: |
+          echo "==================== OS & KERNEL ===================="
+          uname -a
+          cat /etc/os-release | grep -E "PRETTY_NAME|VERSION=" || true
+
+          echo ""
+          echo "==================== CPU ===================="
+          echo "Total vCPU (nproc): $(nproc)"
+          lscpu | grep -E "Model name|Architecture|CPU\(s\)|Thread|Core|MHz" | head -n 10
+          echo -n "Instruksi SIMD    : "
+          grep -m1 -oE "avx512f|avx2|avx|sse4_2" /proc/cpuinfo | sort -u | tr '\n' ' '
+          echo ""
+
+          echo ""
+          echo "==================== RAM & DISK ===================="
+          free -h
+          echo ""
+          df -h / /tmp 2>/dev/null || df -h
+
+          echo ""
+          echo "==================== GPU / ACCEL ===================="
+          lspci 2>/dev/null | grep -iE "vga|3d|display" || echo "Tidak ada GPU fisik"
+          ls -la /dev/dri 2>/dev/null || echo "Tidak ada /dev/dri (100% CPU software encode)"
+
+          echo ""
+          echo "==================== SOFTWARE BAWAAN ===================="
+          for tool in google-chrome chromium chromium-browser Xvfb pulseaudio pactl ffmpeg python3 node; do
+            if command -v "$tool" >/dev/null 2>&1; then
+              ver=$("$tool" --version 2>&1 | head -n 1 || true)
+              echo "[ADA]   $tool -> $ver"
+            else
+              echo "[TIDAK] $tool"
+            fi
+          done
+
+          echo ""
+          echo "==================== IP & SPEED JARINGAN ===================="
+          curl -sS --max-time 8 https://ipinfo.io/json | grep -E '"ip"|"city"|"region"|"country"|"org"' || true
+          echo -n "Tes Download (50 MB) : "
+          curl -sS -o /dev/null -w "%{speed_download} B/s (waktu %{time_total}s)\n" --max-time 20 "https://speed.cloudflare.com/__down?bytes=50000000" | awk '{printf "%.1f Mbps %s %s\n", ($1*8)/1000000, $3, $4}' || true
+          echo -n "Tes Upload   (20 MB) : "
+          dd if=/dev/zero bs=1M count=20 2>/dev/null | curl -sS -o /dev/null -X POST --data-binary @- -w "%{speed_upload} B/s (waktu %{time_total}s)\n" --max-time 20 "https://speed.cloudflare.com/__up" | awk '{printf "%.1f Mbps %s %s\n", ($1*8)/1000000, $3, $4}' || true
+
+      - name: 2. Pasang FFmpeg BtbN 9.1 & Cek Dukungan Device
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xz-utils fonts-dejavu-core
+          url=$(python3 -c 'import urllib.request, json; r=json.loads(urllib.request.urlopen("https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/tags/latest", timeout=20).read()); cands=[a["browser_download_url"] for a in r.get("assets",[]) if "linux64-gpl" in a["name"] and "shared" not in a["name"] and a["name"].endswith(".tar.xz")]; print(next((c for p in ["n9.1","n9.","n8.","master-latest"] for c in cands if p in c), ""))')
+          curl -fsSL "$url" -o /tmp/ffmpeg.tar.xz
+          mkdir -p /tmp/ff_ext
+          tar -xf /tmp/ffmpeg.tar.xz -C /tmp/ff_ext --strip-components=1
+          sudo mv /tmp/ff_ext/bin/ffmpeg /usr/local/bin/ffmpeg
+          sudo chmod +x /usr/local/bin/ffmpeg
+          rm -rf /tmp/ffmpeg.tar.xz /tmp/ff_ext
+
+          ffmpeg -version | head -n 2
+          echo ""
+          echo "=== Cek Input Device pada FFmpeg BtbN (penting untuk Opsi 2) ==="
+          ffmpeg -hide_banner -devices 2>&1 | grep -iE "x11grab|xcbgrab|pulse|alsa" || echo "Tidak ditemukan x11grab/pulse di BtbN static"
+
+      - name: 3. Benchmark Matrix Encode FFmpeg (Batas Maksimal CPU)
+        run: |
+          python3 - << 'PY'
+          import subprocess, time
+
+          FONT = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+          DUR = 10
+
+          cases = [
+              ("720p  30fps | veryfast  | Polos",
+               ["-f","lavfi","-i",f"testsrc2=size=1280x720:rate=30","-f","lavfi","-i","sine=frequency=440:sample_rate=44100",
+                "-t",str(DUR),"-c:v","libx264","-preset","veryfast","-tune","zerolatency","-pix_fmt","yuv420p","-b:v","2800k","-c:a","aac","-b:a","128k","-f","flv","/dev/null"], 30),
+              ("720p  60fps | veryfast  | Polos",
+               ["-f","lavfi","-i",f"testsrc2=size=1280x720:rate=60","-f","lavfi","-i","sine=frequency=440:sample_rate=44100",
+                "-t",str(DUR),"-c:v","libx264","-preset","veryfast","-tune","zerolatency","-pix_fmt","yuv420p","-b:v","4500k","-c:a","aac","-b:a","128k","-f","flv","/dev/null"], 60),
+              ("1080p 30fps | veryfast  | Polos",
+               ["-f","lavfi","-i",f"testsrc2=size=1920x1080:rate=30","-f","lavfi","-i","sine=frequency=440:sample_rate=44100",
+                "-t",str(DUR),"-c:v","libx264","-preset","veryfast","-tune","zerolatency","-pix_fmt","yuv420p","-b:v","4500k","-c:a","aac","-b:a","128k","-f","flv","/dev/null"], 30),
+              ("1080p 60fps | veryfast  | Polos",
+               ["-f","lavfi","-i",f"testsrc2=size=1920x1080:rate=60","-f","lavfi","-i","sine=frequency=440:sample_rate=44100",
+                "-t",str(DUR),"-c:v","libx264","-preset","veryfast","-tune","zerolatency","-pix_fmt","yuv420p","-b:v","6000k","-c:a","aac","-b:a","128k","-f","flv","/dev/null"], 60),
+              ("1080p 60fps | superfast | Polos",
+               ["-f","lavfi","-i",f"testsrc2=size=1920x1080:rate=60","-f","lavfi","-i","sine=frequency=440:sample_rate=44100",
+                "-t",str(DUR),"-c:v","libx264","-preset","superfast","-tune","zerolatency","-pix_fmt","yuv420p","-b:v","6000k","-c:a","aac","-b:a","128k","-f","flv","/dev/null"], 60),
+              ("1080p 30fps | superfast | Overlay+Colorkey+Teks",
+               ["-f","lavfi","-i","testsrc2=size=1920x1080:rate=30",
+                "-f","lavfi","-i","color=c=0x00FF00:s=640x360:r=20",
+                "-f","lavfi","-i","sine=frequency=440:sample_rate=44100",
+                "-f","lavfi","-i","sine=frequency=660:sample_rate=44100",
+                "-filter_complex",f"[1:v]colorkey=0x00FF00:0.25:0.1[ov];[0:v][ov]overlay=x=640:y=80,drawtext=fontfile={FONT}:text='Saweria Rp 50.000':fontsize=36:fontcolor=white:x=50:y=50,format=yuv420p[vout];[2:a][3:a]amix=inputs=2:normalize=0[aout]",
+                "-map","[vout]","-map","[aout]","-t",str(DUR),"-c:v","libx264","-preset","superfast","-tune","zerolatency","-b:v","4500k","-c:a","aac","-b:a","128k","-f","flv","/dev/null"], 30),
+          ]
+
+          print(f"{'Skenario':<48} | {'Waktu':>6} | {'Speed':>7} | {'Max FPS':>8} | Status")
+          print("-" * 92)
+          for name, args, target_fps in cases:
+              t0 = time.monotonic()
+              p = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y"] + args, capture_output=True, text=True)
+              dt = max(0.01, time.monotonic() - t0)
+              if p.returncode != 0:
+                  print(f"{name:<48} | ERROR  | {p.stderr.strip()[:40]}")
+                  continue
+              speed = DUR / dt
+              max_fps = target_fps * speed
+              verdict = "SANGAT LEGA" if speed >= 1.5 else ("AMAN" if speed >= 1.15 else ("MEPET" if speed >= 1.0 else "TIDAK KUAT (<1x)"))
+              print(f"{name:<48} | {dt:5.2f}s | {speed:6.2f}x | {max_fps:8.1f} | {verdict}")
+          PY
+
+      - name: 4. Simulasi Real-Time Widget Donasi (Xvfb + Chrome + PulseAudio + FFmpeg)
+        if: ${{ inputs.tes_widget_chrome != false }}
+        run: |
+          sudo apt-get install -y -qq xvfb pulseaudio pulseaudio-utils
+          # Jika BtbN tidak punya x11grab/pulse, pasang ffmpeg apt di /usr/bin/ffmpeg untuk tes capture
+          FF_BIN="/usr/local/bin/ffmpeg"
+          if ! "$FF_BIN" -hide_banner -devices 2>&1 | grep -qi "x11grab"; then
+            echo "[INFO] FFmpeg BtbN tidak menyertakan x11grab -> memasang ffmpeg sistem (/usr/bin/ffmpeg) khusus untuk tes capture widget..."
+            sudo apt-get install -y -qq ffmpeg
+            FF_BIN="/usr/bin/ffmpeg"
+          fi
+
+          CHROME_BIN=$(command -v google-chrome || command -v chromium || command -v chromium-browser || true)
+          if [ -z "$CHROME_BIN" ]; then
+            echo "[INFO] Chrome belum terpasang bawaan di image ini — melewati tes Chrome."
+            exit 0
+          fi
+
+          cat > /tmp/widget_test.html << 'HTML'
+          <!doctype html>
+          <html><body style="margin:0;background:#00FF00;display:flex;align-items:center;justify-content:center;height:100vh;font-family:sans-serif;">
+            <div style="background:#111827;color:#fff;padding:18px 28px;border-radius:16px;border:3px solid #f59e0b;text-align:center;">
+              <div style="font-size:24px;font-weight:800;color:#fbbf24;">Saweria • Rp 50.000</div>
+              <div style="font-size:16px;margin-top:6px;">Simulasi Alert Box Live</div>
+            </div>
+          </body></html>
+          HTML
+
+          Xvfb :99 -screen 0 640x360x24 -ac >/dev/null 2>&1 &
+          XVFB_PID=$!
+          sleep 1
+
+          pulseaudio --start --exit-idle-time=-1 >/dev/null 2>&1 || true
+          pactl load-module module-null-sink sink_name=widget_sink sink_properties=device.description=WidgetSink >/dev/null 2>&1 || true
+
+          DISPLAY=:99 PULSE_SINK=widget_sink "$CHROME_BIN" \
+            --no-sandbox --disable-gpu --disable-dev-shm-usage \
+            --autoplay-policy=no-user-gesture-required \
+            --window-size=640,360 --window-position=0,0 \
+            --app="file:///tmp/widget_test.html" >/dev/null 2>&1 &
+          CHROME_PID=$!
+          sleep 3
+
+          python3 - "$FF_BIN" << 'PY'
+          import sys, subprocess, time
+
+          ff_bin = sys.argv[1]
+          def read_cpu():
+              with open("/proc/stat") as f:
+                  parts = [int(x) for x in f.readline().split()[1:8]]
+              idle = parts[3] + parts[4]
+              total = sum(parts)
+              return idle, total
+
+          def read_ram_mb():
+              mem = {}
+              with open("/proc/meminfo") as f:
+                  for ln in f:
+                      k, v = ln.split(":", 1)
+                      mem[k] = int(v.strip().split()[0])
+              used_kb = mem["MemTotal"] - mem["MemAvailable"]
+              return used_kb / 1024.0
+
+          print(f"Menggunakan FFmpeg: {ff_bin}")
+          print(f"{'Simulasi Real-Time (12 detik)':<38} | {'CPU Rata2':>9} | {'RAM Used':>9} | {'Status'}")
+          print("-" * 78)
+
+          for label, size, fps, preset, br in [
+              ("720p@30  + Chrome Widget (15fps)", "1280x720", 30, "superfast", "2800k"),
+              ("1080p@30 + Chrome Widget (15fps)", "1920x1080", 30, "superfast", "4500k"),
+          ]:
+              i1, t1 = read_cpu()
+              cmd = [
+                  ff_bin, "-hide_banner", "-loglevel", "error", "-y",
+                  "-re", "-f", "lavfi", "-i", f"testsrc2=size={size}:rate={fps}",
+                  "-f", "x11grab", "-framerate", "15", "-video_size", "640x360", "-i", ":99.0",
+                  "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
+                  "-f", "pulse", "-i", "widget_sink.monitor",
+                  "-filter_complex", "[1:v]colorkey=0x00FF00:0.25:0.1[w];[0:v][w]overlay=(W-w)/2:40,format=yuv420p[vout];[2:a][3:a]amix=inputs=2:normalize=0[aout]",
+                  "-map", "[vout]", "-map", "[aout]",
+                  "-t", "12", "-c:v", "libx264", "-preset", preset, "-tune", "zerolatency",
+                  "-b:v", br, "-c:a", "aac", "-b:a", "128k", "-f", "flv", "/dev/null"
+              ]
+              p = subprocess.run(cmd, capture_output=True, text=True)
+              i2, t2 = read_cpu()
+              cpu_pct = 100.0 * (1.0 - (i2 - i1) / max(1, (t2 - t1)))
+              ram_mb = read_ram_mb()
+              if p.returncode != 0:
+                  print(f"{label:<38} | ERROR     | {ram_mb:6.0f} MB | {p.stderr.strip()[:45]}")
+              else:
+                  status = "AMAN & LEGA" if cpu_pct < 70 else ("CUKUP AMAN" if cpu_pct < 85 else "BERAT (>85%)")
+                  print(f"{label:<38} | {cpu_pct:8.1f}% | {ram_mb:6.0f} MB | {status}")
+          PY
+
+          kill $CHROME_PID $XVFB_PID 2>/dev/null || true
